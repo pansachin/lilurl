@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gofiber/fiber/v3"
@@ -43,6 +44,10 @@ func newTestApp(t *testing.T) *fiber.App {
 	t.Helper()
 	db := newTestDB(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return testApp(db, logger)
+}
+
+func testApp(db *sqlx.DB, logger *slog.Logger) *fiber.App {
 	h := handler.NewHandler(db, logger)
 
 	app := fiber.New()
@@ -76,6 +81,66 @@ func createShortURL(t *testing.T, app *fiber.App, longURL string) map[string]int
 	}
 	json.NewDecoder(resp.Body).Decode(&envelope)
 	return envelope.Result
+}
+
+func TestHandlerErrorLogs(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, path, body, route string
+		status                          int
+	}{
+		{"malformed JSON", "POST", "/api/v1/lilurl", `{"long_url":`, "/api/v1/lilurl", 400},
+		{"bad timestamp", "POST", "/api/v1/lilurl", `{"created_at":"private"}`, "/api/v1/lilurl", 400},
+		{"bad ID", "GET", "/api/v1/id/private", "", "/api/v1/id/:id", 400},
+		{"bad delete ID", "DELETE", "/api/v1/private", "", "/api/v1/:id", 400},
+		{"create", "POST", "/api/v1/lilurl", `{"long_url":"https://private.example.org"}`, "/api/v1/lilurl", 500},
+		{"lookup by ID", "GET", "/api/v1/id/1", "", "/api/v1/id/:id", 500},
+		{"lookup by hash", "GET", "/api/v1/short/private", "", "/api/v1/short/:lilurl", 500},
+		{"delete", "DELETE", "/api/v1/1", "", "/api/v1/:id", 500},
+		{"redirect", "GET", "/private", "", "/:lilurl", 500},
+		{"missing URL", "GET", "/private", "", "", 404},
+		{"missing delete", "DELETE", "/api/v1/1", "", "", 404},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			db := newTestDB(t)
+			app := testApp(db, slog.New(slog.NewJSONHandler(&logs, nil)))
+			if tc.status == http.StatusInternalServerError {
+				if err := db.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			req := httptest.NewRequest(tc.method, tc.path+"?token=private", strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := app.Test(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.status)
+			}
+			if tc.status == http.StatusNotFound {
+				if logs.Len() != 0 {
+					t.Errorf("unexpected log for missing URL: %s", &logs)
+				}
+				return
+			}
+			var entry map[string]string
+			if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+				t.Fatalf("expected one structured log, got %q: %v", logs.String(), err)
+			}
+			if entry["level"] != "ERROR" || entry["msg"] == "" || entry["error"] == "" ||
+				entry["method"] != tc.method || entry["path"] != tc.route {
+				t.Errorf("unexpected log fields: %v", entry)
+			}
+			if tc.status == http.StatusInternalServerError && !strings.Contains(entry["error"], "database is closed") {
+				t.Errorf("missing database error: %v", entry)
+			}
+			if strings.Contains(logs.String(), "private") {
+				t.Errorf("request data in log: %s", &logs)
+			}
+		})
+	}
 }
 
 func TestHealth(t *testing.T) {

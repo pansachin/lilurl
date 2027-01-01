@@ -2,6 +2,7 @@ package lilurl
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"time"
@@ -25,10 +26,24 @@ func NewHandler(db *sqlx.DB, logger *slog.Logger) *Handler {
 	}
 }
 
+func (h *Handler) logError(c fiber.Ctx, message string, cause any) {
+	// Use the route pattern so short links and query strings stay out of logs.
+	h.logger.Error(message, "error", cause, "method", c.Method(), "path", c.Route().Path)
+}
+
+func (h *Handler) serverError(c fiber.Ctx, message string, err error) error {
+	h.logError(c, message, err)
+	return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+		"error": err.Error(),
+	})
+}
+
 func (h *Handler) Create(c fiber.Ctx) error {
 	var payload model.CreateLilURL
 
 	if err := c.Bind().Body(&payload); err != nil {
+		// Decoder messages may quote values from the request body.
+		h.logError(c, "failed to bind request body", fmt.Sprintf("%T", err))
 		return c.SendStatus(fiber.StatusBadRequest)
 	}
 
@@ -37,9 +52,7 @@ func (h *Handler) Create(c fiber.Ctx) error {
 	payload.UpdatedAt = now
 	res, err := h.db.Create(payload)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": err.Error(),
-		})
+		return h.serverError(c, "failed to create short URL", err)
 	}
 	return c.Status(fiber.StatusCreated).JSON(fiber.Map{
 		"result": res,
@@ -57,6 +70,7 @@ func (h *Handler) GetByID(c fiber.Ctx) error {
 
 	intId, err := strconv.Atoi(id)
 	if err != nil {
+		h.logError(c, "failed to parse URL ID", errors.Unwrap(err))
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "id must be a number",
 		})
@@ -64,9 +78,7 @@ func (h *Handler) GetByID(c fiber.Ctx) error {
 
 	res, err := h.db.GetByID(int64(intId))
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": err.Error(),
-		})
+		return h.serverError(c, "failed to look up URL by ID", err)
 	}
 
 	if res.ID == 0 {
@@ -91,9 +103,7 @@ func (h *Handler) GetByShortURL(c fiber.Ctx) error {
 
 	res, err := h.db.GetByShortURL(lilurl)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": err.Error(),
-		})
+		return h.serverError(c, "failed to look up short URL", err)
 	}
 
 	if res.ID == 0 {
@@ -118,6 +128,7 @@ func (h *Handler) Delete(c fiber.Ctx) error {
 
 	intId, err := strconv.Atoi(id)
 	if err != nil {
+		h.logError(c, "failed to parse URL ID", errors.Unwrap(err))
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": "id must be a number",
 		})
@@ -129,9 +140,7 @@ func (h *Handler) Delete(c fiber.Ctx) error {
 				"error": "not found",
 			})
 		}
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": err.Error(),
-		})
+		return h.serverError(c, "failed to delete short URL", err)
 	}
 
 	return c.SendStatus(fiber.StatusNoContent)
@@ -148,9 +157,7 @@ func (h *Handler) Get(c fiber.Ctx) error {
 
 	res, err := h.db.GetByShortURL(lilurl)
 	if err != nil {
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": err.Error(),
-		})
+		return h.serverError(c, "failed to resolve redirect", err)
 	}
 
 	if res.ID == 0 {
